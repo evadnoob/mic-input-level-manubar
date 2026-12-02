@@ -6,7 +6,7 @@ enum MeterImage {
     static let segments = 12
     private static let segmentWidth: CGFloat = 3
     private static let gap: CGFloat = 1
-    private static let height: CGFloat = 18
+    private static let height: CGFloat = 20
     private static let barInset: CGFloat = 2
     private static let textSpacing: CGFloat = 4
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
