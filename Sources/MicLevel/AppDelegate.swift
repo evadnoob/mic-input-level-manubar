@@ -57,8 +57,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pendingPeak = max(pendingPeak, peak)
         }
         meter.onConfigurationChange = { [weak self] error in
-            self?.statusText = error.map { "Error: \($0.localizedDescription)" } ?? "Monitoring"
-            self?.updateDeviceName()
+            guard let self else { return }
+            statusText = error.map { "Error: \($0.localizedDescription)" } ?? "Monitoring"
+            // The first start may have failed, so the refresh timer may not be running yet.
+            if error == nil, refreshTimer == nil {
+                startRefreshTimer()
+            }
+            updateDeviceName()
+            render()
         }
 
         render()
@@ -135,7 +141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateDeviceName() {
-        let name = AVCaptureDevice.default(for: .audio)?.localizedName ?? "No input device"
+        // Show the device the meter is reading, not the system default.
+        let name = meter.currentDeviceName ?? "Not monitoring"
         deviceItem.title = "Input: \(name)"
     }
 
