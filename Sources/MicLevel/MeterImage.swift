@@ -6,7 +6,8 @@ enum MeterImage {
     static let segments = 12
     private static let segmentWidth: CGFloat = 3
     private static let gap: CGFloat = 1
-    private static let height: CGFloat = 16
+    private static let height: CGFloat = 18
+    private static let barInset: CGFloat = 2
     private static let textSpacing: CGFloat = 4
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     private static let meterWidth = CGFloat(segments) * (segmentWidth + gap) - gap
@@ -40,9 +41,9 @@ enum MeterImage {
             for index in 0..<segments {
                 let rect = NSRect(
                     x: CGFloat(index) * (segmentWidth + gap),
-                    y: 3,
+                    y: barInset,
                     width: segmentWidth,
-                    height: height - 6
+                    height: height - barInset * 2
                 )
                 let isLit = index < litCount || index == peakIndex
                 let color = isLit ? color(forSegment: index) : NSColor.tertiaryLabelColor
