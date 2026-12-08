@@ -28,9 +28,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var peakHoldSetAt = Date.distantPast
     private var lastClipAt: Date?
 
-    private var statusText = "Starting"
+    private enum Access {
+        case waiting   // not asked yet, or the prompt is open
+        case denied    // denied or restricted
+        case granted
+    }
+
+    private static let accessCheckInterval: TimeInterval = 2
+
+    private var access: Access = .waiting
+    private var accessTimer: Timer?
     private var isPaused = false
-    private var permissionDenied = false
+    private var startError: String?
 
     private var showDecibels: Bool {
         get { UserDefaults.standard.object(forKey: DefaultsKey.showDecibels) as? Bool ?? true }
@@ -58,7 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         meter.onConfigurationChange = { [weak self] error in
             guard let self else { return }
-            statusText = error.map { "Error: \($0.localizedDescription)" } ?? "Monitoring"
+            startError = error?.localizedDescription
             // The first start may have failed, so the refresh timer may not be running yet.
             if error == nil, refreshTimer == nil {
                 startRefreshTimer()
@@ -69,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         render()
         requestPermissionAndStart()
+        startAccessTimer()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -119,18 +129,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateMenuItems() {
         pauseItem.title = isPaused ? "Resume Monitoring" : "Pause Monitoring"
-        pauseItem.isEnabled = !permissionDenied
+        pauseItem.isEnabled = access == .granted
         showDecibelsItem.state = showDecibels ? .on : .off
-        permissionItem.isHidden = !permissionDenied
-
-        if meter.isRunning {
-            levelItem.title = String(
-                format: "Level: %@ dBFS   Peak: %@ dBFS",
-                formatDB(displayLevel), formatDB(peakHold)
-            )
-        } else {
-            levelItem.title = statusText
-        }
+        permissionItem.isHidden = access == .granted
+        levelItem.title = statusDescription
 
         if let lastClipAt {
             clipItem.title = "Last clip: \(Self.clipTimeFormatter.string(from: lastClipAt))"
@@ -168,23 +170,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func markPermissionDenied() {
-        permissionDenied = true
-        statusText = "Microphone access denied"
+        access = .denied
+        if meter.isRunning {
+            stopMonitoring()
+        }
         render()
+        updateMenuItems()
     }
 
     private func startMonitoring() {
-        permissionDenied = false
+        access = .granted
         do {
             try meter.start()
             isPaused = false
-            statusText = "Monitoring"
+            startError = nil
             startRefreshTimer()
         } catch {
-            statusText = "Error: \(error.localizedDescription)"
+            startError = error.localizedDescription
         }
         updateDeviceName()
         render()
+        updateMenuItems()
+    }
+
+    /// Polls the microphone authorization so the app notices when access is
+    /// granted or removed in System Settings while it is running.
+    private func startAccessTimer() {
+        let timer = Timer(timeInterval: Self.accessCheckInterval, repeats: true) { [weak self] _ in
+            self?.checkAccess()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        accessTimer = timer
+    }
+
+    private func checkAccess() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            if access != .granted, !isPaused {
+                startMonitoring()
+            }
+        case .denied, .restricted:
+            if access != .denied {
+                markPermissionDenied()
+            }
+        case .notDetermined:
+            break
+        @unknown default:
+            break
+        }
     }
 
     private func stopMonitoring() {
@@ -195,7 +228,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingPeak = LevelMeter.floorDB
         displayLevel = LevelMeter.floorDB
         peakHold = LevelMeter.floorDB
-        statusText = "Paused"
         render()
     }
 
@@ -245,11 +277,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusItem.length = length
         }
 
-        if !meter.isRunning {
-            let symbol = permissionDenied ? "mic.slash" : (isPaused ? "mic.slash" : "mic")
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: statusText)
-            button.image?.isTemplate = true
-            button.toolTip = statusText
+        if let status = currentStatus {
+            button.image = MeterImage.make(status: status, showsText: showDecibels)
+            button.toolTip = statusDescription
             return
         }
 
@@ -259,6 +289,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             text: showDecibels ? formatDB(displayLevel) : nil
         )
         button.toolTip = "Mic level \(formatDB(displayLevel)) dBFS, peak \(formatDB(peakHold)) dBFS"
+    }
+
+    /// The state shown instead of the meter, or nil when the meter is running.
+    private var currentStatus: MeterImage.Status? {
+        switch access {
+        case .waiting:
+            return .init(symbol: "mic", label: "Allow mic", color: .systemOrange)
+        case .denied:
+            return .init(symbol: "mic.slash", label: "No access", color: .systemRed)
+        case .granted:
+            if isPaused {
+                return .init(symbol: "mic.slash", label: "Paused", color: .secondaryLabelColor)
+            }
+            if !meter.isRunning {
+                return .init(symbol: "exclamationmark.triangle", label: "No input", color: .systemOrange)
+            }
+            return nil
+        }
+    }
+
+    /// Longer description of the current state for the menu and tooltip.
+    private var statusDescription: String {
+        switch access {
+        case .waiting:
+            return "MicLevel needs microphone access. Click Allow on the macOS prompt."
+        case .denied:
+            return "No microphone access. Allow MicLevel in Privacy & Security."
+        case .granted:
+            if isPaused { return "Paused" }
+            if !meter.isRunning { return "Not monitoring: \(startError ?? "no input device")" }
+            return String(
+                format: "Level: %@ dBFS   Peak: %@ dBFS",
+                formatDB(displayLevel), formatDB(peakHold)
+            )
+        }
     }
 
     private func formatDB(_ value: Float) -> String {
