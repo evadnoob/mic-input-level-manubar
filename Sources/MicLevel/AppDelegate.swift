@@ -142,10 +142,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panelController.prepareToOpen(panelContent())
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(panelView)
+        // A click outside MicLevel does not always take the keyboard from the panel (for example, a click on an
+        // empty part of the menu bar), so close on any click in another app too.
+        if !keepsPanelOpen, outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] _ in
+                guard let self, self.panel.isVisible else { return }
+                self.closedByResignAt = Date()
+                self.closePanel()
+            }
+        }
     }
+
+    private var outsideClickMonitor: Any?
 
     private func closePanel() {
         panel.orderOut(nil)
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
     }
 
     private let keepsPanelOpen = CommandLine.arguments.contains("--show-panel")
