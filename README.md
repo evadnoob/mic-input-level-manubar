@@ -18,12 +18,32 @@ Click the menu bar item to open the control panel:
 
 Audio is not recorded or stored. If no audio arrives for 3 seconds, or after the Mac wakes from sleep, the meter restarts.
 
-## Requirements
+## Install
 
-- macOS 13 or later
-- Xcode or the Xcode Command Line Tools (Swift 5.9 or later)
+MicLevel needs macOS 13 or later and runs on Apple silicon and Intel Macs.
 
-## Build and run
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask evadnoob/tap/miclevel
+```
+
+To upgrade later: `brew upgrade --cask miclevel`.
+
+Or download `MicLevel-<version>.zip` from the [latest release](https://github.com/evadnoob/mic-input-level-manubar/releases/latest), unzip it, and move `MicLevel.app` to `/Applications`.
+
+MicLevel is not notarized by Apple. The Homebrew cask removes the quarantine flag, so it opens normally. If you downloaded the zip, macOS blocks the first launch:
+
+1. Open MicLevel. macOS says it cannot verify the app. Click **Done**.
+2. Open System Settings > Privacy & Security, scroll to Security, and click **Open Anyway** next to MicLevel.
+
+Or run `xattr -dr com.apple.quarantine /Applications/MicLevel.app` once.
+
+On first launch, macOS asks for microphone access. If access was denied, enable MicLevel in System Settings > Privacy & Security > Microphone.
+
+## Build from source
+
+Requires Xcode or the Xcode Command Line Tools (Swift 5.9 or later).
 
 ```sh
 ./build.sh            # builds build/MicLevel.app
@@ -36,7 +56,7 @@ To install to `/Applications` and launch:
 ./build.sh install
 ```
 
-On first launch, macOS asks for microphone access. If access was denied, enable MicLevel in System Settings > Privacy & Security > Microphone, then restart the app.
+`./build.sh package` also writes `build/MicLevel-<version>.zip`. Set `UNIVERSAL=1` to build for Apple silicon and Intel; that needs full Xcode.
 
 ## Notes
 
