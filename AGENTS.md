@@ -78,7 +78,12 @@ These rules replace the global "follow-up commits have no prefix" rule for this 
 
 - The tap is the public repository https://github.com/evadnoob/homebrew-tap, cask `Casks/miclevel.rb`.
 - Users install with `brew install --cask evadnoob/tap/miclevel`.
-- The cask removes the quarantine attribute in `postflight`, because the app is not notarized. Keep that block.
+- The cask removes the quarantine attribute in `postflight_steps`, because the app is not notarized. Keep that block.
+- Homebrew 7 does not allow `postflight` in casks, and step arguments cannot use `appdir`. The step runs `xattr` with
+  `chdir: "{{appdir}}"` and a relative app path. After changing the cask, run `brew style --cask evadnoob/tap/miclevel`
+  and `brew audit --cask --strict --online evadnoob/tap/miclevel`.
+- Users install from a non-official tap, which Homebrew must trust. The fully qualified `brew install --cask
+  evadnoob/tap/miclevel` trusts only that cask, so keep the README install command fully qualified.
 - Update the cask only with `scripts/update-cask.sh`, which takes the sha256 from the published release. Do not edit the
   version or sha256 by hand.
 - Commits to the tap also use Conventional Commits and the gmail author address.
