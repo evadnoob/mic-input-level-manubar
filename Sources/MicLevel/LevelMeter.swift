@@ -92,6 +92,8 @@ final class LevelMeter {
         // configuration change, which handleConfigurationChange ignores when the
         // device and format did not change.
         let engine = AVAudioEngine()
+        var started = false
+        defer { if !started { Self.retire(engine) } }
         let input = engine.inputNode
         if explicit {
             guard let unit = input.audioUnit else { throw MeterError.noInputDevice }
@@ -127,6 +129,7 @@ final class LevelMeter {
             throw error
         }
 
+        started = true
         self.engine = engine
         currentDeviceID = deviceID
         currentFormat = format
@@ -167,12 +170,25 @@ final class LevelMeter {
         guard isRunning, let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        Self.retire(engine)
         self.engine = nil
         currentDeviceID = nil
         currentFormat = nil
         currentDeviceName = nil
         currentDevice = nil
         isRunning = false
+    }
+
+    /// Keeps a stopped engine alive for a few seconds before it is freed.
+    ///
+    /// When an input device disappears, AVAudioEngine queues its own device-change
+    /// callback (AVAudioIOUnit::IOUnitPropertyListener). If the engine is freed
+    /// before that callback runs, the callback reads freed memory and the app
+    /// crashes with EXC_BAD_ACCESS.
+    private static func retire(_ engine: AVAudioEngine) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            withExtendedLifetime(engine) {}
+        }
     }
 
     /// Rebuilds the engine. Called after wake from sleep or when audio stops arriving.
