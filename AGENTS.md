@@ -38,13 +38,19 @@ These rules replace the global "follow-up commits have no prefix" rule for this 
 - The menu bar item opens a control panel, not an `NSMenu`. The panel copies the look of the Simple Clipboard History
   control panel in `~/Projects/simple-clipboard` (`SettingsPanelView.swift`, `PanelControls.swift`,
   `InterfaceStyle.swift`, screenshot `docs/screenshots/control-panel.png`).
-- Keep the same structure: a status header, gray section bars with bold titles, rows with a label on the left and a
-  native popup button on the right, native checkboxes, and a footer with icon links (Pause or Resume on the left, Quit
-  on the right).
+- Keep the same structure: a header with icon, title, live meter and status line; gray section bars with bold titles;
+  rows with a label on the left and a native popup button on the right; native checkboxes; and a footer of centered
+  icon links separated by dividers (Sound Settings, Quit).
+- Files copied from Simple Clipboard History are marked "Copied from Simple Clipboard History" at the top
+  (`Sources/MicLevel/Panel/`). Change them only to stay in sync with Simple Clipboard, or to remove parts MicLevel does not use.
 - If Simple Clipboard changes its panel style, copy the change here instead of inventing a different style.
 - Do not add a main window, a preferences window, or a settings file. Settings live in the panel and in user defaults.
 - The menu bar item has a fixed width in every state, so it never shifts other menu bar items.
-- After a user interface change, build, run, and take a screenshot of the open panel before reporting it done.
+- After a user interface change, build, run, and take a screenshot of the open panel before reporting it done:
+  1. Run `pkill -x MicLevel`, then `open build/MicLevel.app --args --show-panel`. With `--show-panel` the panel opens
+     after 3 seconds and stays open until Esc.
+  2. Find the panel window id with `CGWindowListCopyWindowInfo` (owner name `MicLevel`, width 390).
+  3. Run `screencapture -x -o -l <window id> .agent-workspace/panel.png` with an absolute path.
 
 ## Build and run
 

@@ -25,7 +25,7 @@ enum MeterImage {
     }
 
     /// Every status label, used to size the image so all states have the same width.
-    static let statusLabels = ["No access", "Allow mic", "Paused", "No input"]
+    static let statusLabels = ["No access", "Allow mic", "Paused", "No input", "Mic off"]
     private static let statusFont = NSFont.systemFont(ofSize: 11, weight: .medium)
     private static let symbolSize: CGFloat = 14
 

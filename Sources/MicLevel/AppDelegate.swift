@@ -2,9 +2,11 @@ import AppKit
 import AVFoundation
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private enum DefaultsKey {
         static let showDecibels = "showDecibels"
+        static let preferredDeviceUID = "preferredDeviceUID"
+        static let preferredDeviceName = "preferredDeviceName"
     }
 
     private static let refreshInterval: TimeInterval = 1.0 / 20.0
@@ -13,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let peakHoldSeconds: TimeInterval = 1.5
     private static let peakDecayPerSecond: Float = 20
     private static let clipThresholdDB: Float = -0.1
+    /// If no audio arrives for this long while monitoring, the meter restarts.
+    private static let silenceRestartSeconds: TimeInterval = 3
 
     private var statusItem: NSStatusItem!
     private let meter = LevelMeter()
@@ -21,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Maximum values received since the last refresh tick.
     private var pendingRMS: Float = LevelMeter.floorDB
     private var pendingPeak: Float = LevelMeter.floorDB
+    private var lastAudioAt = Date()
 
     // Displayed values with meter ballistics applied.
     private var displayLevel: Float = LevelMeter.floorDB
@@ -40,112 +45,173 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var accessTimer: Timer?
     private var isPaused = false
     private var startError: String?
+    private var loginMessage: String?
+    /// Polled with the access check, because reading it on every refresh tick is too slow.
+    private var isLidClosed = AudioDevices.isLidClosed
 
     private var showDecibels: Bool {
         get { UserDefaults.standard.object(forKey: DefaultsKey.showDecibels) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: DefaultsKey.showDecibels) }
     }
 
-    private let deviceItem = NSMenuItem(title: "Input: -", action: nil, keyEquivalent: "")
-    private let levelItem = NSMenuItem(title: "Level: -", action: nil, keyEquivalent: "")
-    private let clipItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let pauseItem = NSMenuItem(title: "Pause Monitoring", action: #selector(togglePause), keyEquivalent: "p")
-    private let showDecibelsItem = NSMenuItem(title: "Show dB Value", action: #selector(toggleShowDecibels), keyEquivalent: "")
-    private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-    private let permissionItem = NSMenuItem(title: "Open Microphone Privacy Settings", action: #selector(openPrivacySettings), keyEquivalent: "")
+    private var preferredDevice: (uid: String, name: String)? {
+        get {
+            let defaults = UserDefaults.standard
+            guard let uid = defaults.string(forKey: DefaultsKey.preferredDeviceUID) else { return nil }
+            return (uid, defaults.string(forKey: DefaultsKey.preferredDeviceName) ?? uid)
+        }
+        set {
+            UserDefaults.standard.set(newValue?.uid, forKey: DefaultsKey.preferredDeviceUID)
+            UserDefaults.standard.set(newValue?.name, forKey: DefaultsKey.preferredDeviceName)
+        }
+    }
+
+    // MARK: - Panel
+
+    private let panelView = ControlPanelView()
+    private lazy var panelController: ControlPanelWindowController = {
+        let controller = ControlPanelWindowController(view: panelView) { [weak self] in
+            let window = self?.statusItem.button?.window
+            return (window?.frame, (window?.screen ?? NSScreen.main)?.visibleFrame
+                    ?? NSRect(x: 0, y: 0, width: 800, height: 600))
+        }
+        controller.panel.delegate = self
+        return controller
+    }()
+    private var panel: FloatingPanel { panelController.panel }
+    /// When the panel last closed because it lost the keyboard. A click on the menu bar item closes the panel
+    /// that way just before the click's action arrives; the action must not reopen it.
+    private var closedByResignAt = Date.distantPast
+    /// The state the open panel shows, so a tick can rebuild the panel when the state changes.
+    private var panelState: MonitorState?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.imagePosition = .imageOnly
         statusItem.button?.title = ""
-        buildMenu()
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(togglePanel)
+        statusItem.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        panelView.actions = makeActions()
 
+        meter.preferredDeviceUID = preferredDevice?.uid
         meter.onLevels = { [weak self] rms, peak in
             guard let self else { return }
             pendingRMS = max(pendingRMS, rms)
             pendingPeak = max(pendingPeak, peak)
+            lastAudioAt = Date()
         }
         meter.onConfigurationChange = { [weak self] error in
             guard let self else { return }
             startError = error?.localizedDescription
+            lastAudioAt = Date()
             // The first start may have failed, so the refresh timer may not be running yet.
             if error == nil, refreshTimer == nil {
                 startRefreshTimer()
             }
-            updateDeviceName()
             render()
+            refreshPanel()
+        }
+        meter.onDevicesChange = { [weak self] in self?.refreshPanel() }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.meter.isRunning else { return }
+            self.lastAudioAt = Date()
+            self.meter.restart(reason: "wake from sleep")
         }
 
         render()
         requestPermissionAndStart()
         startAccessTimer()
+
+        // For screenshots: `open build/MicLevel.app --args --show-panel`. The panel stays open until Esc.
+        if keepsPanelOpen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.togglePanel() }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         meter.stop()
     }
 
-    // MARK: - Menu
+    @objc private func togglePanel() {
+        if panel.isVisible { closePanel(); return }
+        if Date().timeIntervalSince(closedByResignAt) < 0.3 { return }
+        panelController.prepareToOpen(panelContent())
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(panelView)
+    }
 
-    private func buildMenu() {
-        let menu = NSMenu()
-        menu.delegate = self
-        menu.autoenablesItems = false
+    private func closePanel() {
+        panel.orderOut(nil)
+    }
 
-        deviceItem.isEnabled = false
-        levelItem.isEnabled = false
-        clipItem.isEnabled = false
-        clipItem.isHidden = true
-        permissionItem.isHidden = true
+    private let keepsPanelOpen = CommandLine.arguments.contains("--show-panel")
 
-        for item in [pauseItem, showDecibelsItem, loginItem, permissionItem] {
-            item.target = self
+    func windowDidResignKey(_ notification: Notification) {
+        guard panel.isVisible, !keepsPanelOpen else { return }
+        closedByResignAt = Date()
+        closePanel()
+    }
+
+    private func refreshPanel() {
+        guard panel.isVisible else { return }
+        panelController.show(panelContent())
+    }
+
+    private func panelContent() -> ControlPanelContent {
+        panelState = monitorState
+        return ControlPanelContent(
+            state: monitorState,
+            devices: AudioDevices.inputDevices(),
+            preferredDevice: preferredDevice,
+            currentDevice: meter.isRunning ? meter.currentDevice : nil,
+            isLidClosed: isLidClosed,
+            showDecibels: showDecibels,
+            loginEnabled: SMAppService.mainApp.status == .enabled,
+            loginMessage: loginMessage
+        )
+    }
+
+    private func makeActions() -> ControlPanelActions {
+        var actions = ControlPanelActions()
+        actions.selectDevice = { [weak self] device in
+            guard let self else { return }
+            preferredDevice = device
+            meter.preferredDeviceUID = device?.uid
+            render()
+            refreshPanel()
         }
-
-        menu.addItem(deviceItem)
-        menu.addItem(levelItem)
-        menu.addItem(clipItem)
-        menu.addItem(.separator())
-        menu.addItem(pauseItem)
-        menu.addItem(showDecibelsItem)
-        menu.addItem(loginItem)
-        menu.addItem(permissionItem)
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit MicLevel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        statusItem.menu = menu
-    }
-
-    func menuWillOpen(_ menu: NSMenu) {
-        updateDeviceName()
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        updateMenuItems()
-    }
-
-    private static let clipTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.timeStyle = .medium
-        return formatter
-    }()
-
-    private func updateMenuItems() {
-        pauseItem.title = isPaused ? "Resume Monitoring" : "Pause Monitoring"
-        pauseItem.isEnabled = access == .granted
-        showDecibelsItem.state = showDecibels ? .on : .off
-        permissionItem.isHidden = access == .granted
-        levelItem.title = statusDescription
-
-        if let lastClipAt {
-            clipItem.title = "Last clip: \(Self.clipTimeFormatter.string(from: lastClipAt))"
-            clipItem.isHidden = false
-        } else {
-            clipItem.isHidden = true
+        actions.setMonitoring = { [weak self] on in
+            guard let self else { return }
+            if on {
+                startMonitoring()
+            } else {
+                isPaused = true
+                stopMonitoring()
+            }
+            refreshPanel()
         }
-    }
-
-    private func updateDeviceName() {
-        // Show the device the meter is reading, not the system default.
-        let name = meter.currentDeviceName ?? "Not monitoring"
-        deviceItem.title = "Input: \(name)"
+        actions.setShowDecibels = { [weak self] on in
+            self?.showDecibels = on
+            self?.render()
+            self?.refreshPanel()
+        }
+        actions.setLoginEnabled = { [weak self] on in self?.setLaunchAtLogin(on) }
+        actions.openLoginSettings = { Self.openSettings("x-apple.systempreferences:com.apple.LoginItems-Settings.extension") }
+        actions.openPrivacySettings = { [weak self] in
+            self?.closePanel()
+            Self.openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+        }
+        actions.openSoundSettings = { [weak self] in
+            self?.closePanel()
+            Self.openSettings("x-apple.systempreferences:com.apple.Sound-Settings.extension")
+        }
+        actions.quit = { NSApplication.shared.terminate(nil) }
+        actions.close = { [weak self] in self?.closePanel() }
+        return actions
     }
 
     // MARK: - Permission and lifecycle
@@ -175,22 +241,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopMonitoring()
         }
         render()
-        updateMenuItems()
+        refreshPanel()
     }
 
     private func startMonitoring() {
         access = .granted
+        isPaused = false
+        lastAudioAt = Date()
         do {
             try meter.start()
-            isPaused = false
             startError = nil
             startRefreshTimer()
         } catch {
             startError = error.localizedDescription
         }
-        updateDeviceName()
         render()
-        updateMenuItems()
+        refreshPanel()
     }
 
     /// Polls the microphone authorization so the app notices when access is
@@ -204,6 +270,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func checkAccess() {
+        let lidClosed = AudioDevices.isLidClosed
+        if lidClosed != isLidClosed {
+            isLidClosed = lidClosed
+            render()
+            refreshPanel()
+        }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             if access != .granted, !isPaused {
@@ -236,9 +308,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let timer = Timer(timeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             self?.tick()
         }
-        // Common mode keeps the meter moving while the menu is open.
+        // Common mode keeps the meter moving while the panel's dropdowns are open.
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
+    }
+
+    private func setLaunchAtLogin(_ on: Bool) {
+        do {
+            if on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            loginMessage = SMAppService.mainApp.status == .requiresApproval
+                ? "Approve MicLevel in Login Items settings\u{2026}" : nil
+        } catch {
+            loginMessage = "Could not change: \(error.localizedDescription)"
+        }
+        refreshPanel()
+    }
+
+    private static func openSettings(_ address: String) {
+        if let url = URL(string: address) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: - Rendering
@@ -246,6 +339,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func tick() {
         let dt = Float(Self.refreshInterval)
         let now = Date()
+
+        if meter.isRunning, now.timeIntervalSince(lastAudioAt) > Self.silenceRestartSeconds {
+            lastAudioAt = now
+            meter.restart(reason: "no audio for \(Int(Self.silenceRestartSeconds)) seconds")
+        }
 
         displayLevel = max(pendingRMS, displayLevel - Self.levelDecayPerSecond * dt)
 
@@ -264,7 +362,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingPeak = LevelMeter.floorDB
 
         render()
-        updateMenuItems()
+        if panel.isVisible {
+            if panelState != monitorState { refreshPanel() }
+            panelView.update(ControlPanelLevels(level: displayLevel, peak: peakHold, lastClipAt: lastClipAt))
+        }
+    }
+
+    private var monitorState: MonitorState {
+        switch access {
+        case .waiting: return .waitingForAccess
+        case .denied: return .accessDenied
+        case .granted:
+            if isPaused { return .paused }
+            if !meter.isRunning { return .noInput(startError ?? "No input device") }
+            return .monitoring
+        }
+    }
+
+    /// True when the meter reads the built-in microphone while the lid is closed, so it can only read silence.
+    private var readsDisabledBuiltInMicrophone: Bool {
+        meter.isRunning && meter.currentDevice?.isBuiltIn == true && isLidClosed
     }
 
     private func render() {
@@ -279,96 +396,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if let status = currentStatus {
             button.image = MeterImage.make(status: status, showsText: showDecibels)
-            button.toolTip = statusDescription
+            button.toolTip = nil
+            button.setAccessibilityLabel("MicLevel, \(status.label)")
             return
         }
 
         button.image = MeterImage.make(
             level: displayLevel,
             peak: peakHold,
-            text: showDecibels ? formatDB(displayLevel) : nil
+            text: showDecibels ? ControlPanelView.formatDB(displayLevel) : nil
         )
-        button.toolTip = "Mic level \(formatDB(displayLevel)) dBFS, peak \(formatDB(peakHold)) dBFS"
+        button.toolTip = nil
+        button.setAccessibilityLabel("MicLevel, level \(ControlPanelView.formatDB(displayLevel)) dB")
     }
 
     /// The state shown instead of the meter, or nil when the meter is running.
     private var currentStatus: MeterImage.Status? {
-        switch access {
-        case .waiting:
+        switch monitorState {
+        case .waitingForAccess:
             return .init(symbol: "mic", label: "Allow mic", color: .systemOrange)
-        case .denied:
+        case .accessDenied:
             return .init(symbol: "mic.slash", label: "No access", color: .systemRed)
-        case .granted:
-            if isPaused {
-                return .init(symbol: "mic.slash", label: "Paused", color: .secondaryLabelColor)
-            }
-            if !meter.isRunning {
-                return .init(symbol: "exclamationmark.triangle", label: "No input", color: .systemOrange)
+        case .paused:
+            return .init(symbol: "mic.slash", label: "Paused", color: .secondaryLabelColor)
+        case .noInput:
+            return .init(symbol: "exclamationmark.triangle", label: "No input", color: .systemOrange)
+        case .monitoring:
+            if readsDisabledBuiltInMicrophone {
+                return .init(symbol: "exclamationmark.triangle", label: "Mic off", color: .systemOrange)
             }
             return nil
-        }
-    }
-
-    /// Longer description of the current state for the menu and tooltip.
-    private var statusDescription: String {
-        switch access {
-        case .waiting:
-            return "MicLevel needs microphone access. Click Allow on the macOS prompt."
-        case .denied:
-            return "No microphone access. Allow MicLevel in Privacy & Security."
-        case .granted:
-            if isPaused { return "Paused" }
-            if !meter.isRunning { return "Not monitoring: \(startError ?? "no input device")" }
-            return String(
-                format: "Level: %@ dBFS   Peak: %@ dBFS",
-                formatDB(displayLevel), formatDB(peakHold)
-            )
-        }
-    }
-
-    private func formatDB(_ value: Float) -> String {
-        // At or below the meter floor there is effectively no input.
-        if value <= MeterImage.minDB { return "---" }
-        return String(format: "%.0f", value)
-    }
-
-    // MARK: - Actions
-
-    @objc private func togglePause() {
-        if isPaused || !meter.isRunning {
-            startMonitoring()
-        } else {
-            isPaused = true
-            stopMonitoring()
-        }
-        updateMenuItems()
-    }
-
-    @objc private func toggleShowDecibels() {
-        showDecibels.toggle()
-        render()
-        updateMenuItems()
-    }
-
-    @objc private func toggleLaunchAtLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-            loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        } catch {
-            let alert = NSAlert(error: error)
-            alert.messageText = "Could not change Launch at Login"
-            alert.runModal()
-        }
-        updateMenuItems()
-    }
-
-    @objc private func openPrivacySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-            NSWorkspace.shared.open(url)
         }
     }
 }
