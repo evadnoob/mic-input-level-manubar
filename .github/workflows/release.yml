@@ -1,0 +1,37 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the app version
+        run: |
+          version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)"
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match CFBundleShortVersionString $version in Resources/Info.plist"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build a universal app and package it
+        run: UNIVERSAL=1 ./build.sh package
+
+      - name: Check the binary has both architectures
+        run: lipo build/MicLevel.app/Contents/MacOS/MicLevel -verify_arch arm64 x86_64
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "build/MicLevel-$VERSION.zip" "build/MicLevel-$VERSION.zip.sha256" \
+            --title "MicLevel $VERSION" --generate-notes

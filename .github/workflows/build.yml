@@ -1,0 +1,16 @@
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build a universal app and package it
+        run: UNIVERSAL=1 ./build.sh package
+      - name: Check the binary has both architectures
+        run: lipo build/MicLevel.app/Contents/MacOS/MicLevel -verify_arch arm64 x86_64

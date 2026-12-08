@@ -13,19 +13,20 @@ enum MeterError: LocalizedError {
     }
 }
 
-/// Reads the system default input device with AVAudioEngine and reports
-/// RMS and peak levels in dBFS on the main queue.
+/// Reads an input device with AVAudioEngine and reports RMS and peak levels in
+/// dBFS on the main queue.
 ///
-/// AVAudioEngine does not reliably follow changes to the default input device,
-/// so the meter listens for those changes with Core Audio and builds a new
-/// engine bound to the new device.
+/// The meter reads the preferred device when it is connected, and the system
+/// default input device otherwise. AVAudioEngine does not reliably follow device
+/// changes, so the meter listens for them with Core Audio and builds a new engine
+/// bound to the new device.
 final class LevelMeter {
     static let floorDB: Float = -120
 
     private let logger = Logger(subsystem: "dev.davidboon.MicLevel", category: "LevelMeter")
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
-    private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    private var deviceListener: AudioObjectPropertyListenerBlock?
     private(set) var isRunning = false
     /// True between start() and stop(), even if the engine failed to start,
     /// so a later device change can retry.
@@ -36,17 +37,36 @@ final class LevelMeter {
     /// Name of the device the meter is reading, or nil when not running.
     private(set) var currentDeviceName: String?
 
+    /// UID of the device to read, or nil for the system default input device.
+    var preferredDeviceUID: String? {
+        didSet {
+            guard preferredDeviceUID != oldValue else { return }
+            reconcile(reason: "preferred device changed")
+        }
+    }
+
+    /// True when a preferred device is set but not connected, so the meter reads the system default.
+    var isUsingFallback: Bool {
+        guard let preferredDeviceUID else { return false }
+        return AudioDevices.deviceID(forUID: preferredDeviceUID) == nil
+    }
+
+    /// The device the meter is reading, or nil when not running.
+    private(set) var currentDevice: InputDevice?
+
     /// Called on the main queue with (rmsDB, peakDB) for each audio buffer.
     var onLevels: ((Float, Float) -> Void)?
     /// Called on the main queue after the meter restarts on a different device or format.
     var onConfigurationChange: ((Error?) -> Void)?
+    /// Called on the main queue when devices are connected or disconnected, or the default input changes.
+    var onDevicesChange: (() -> Void)?
 
     init() {
-        addDefaultDeviceListener()
+        addDeviceListeners()
     }
 
     deinit {
-        removeDefaultDeviceListener()
+        removeDeviceListeners()
     }
 
     func start() throws {
@@ -62,19 +82,31 @@ final class LevelMeter {
     private func startEngine() throws {
         guard !isRunning else { return }
 
-        guard let deviceID = Self.defaultInputDeviceID() else {
-            logger.error("start failed: no default input device")
+        guard let (deviceID, explicit) = targetDevice() else {
+            logger.error("start failed: no input device")
             throw MeterError.noInputDevice
         }
 
         // A new engine for each start binds to the current default input device.
-        // Do not set the device explicitly: that posts a configuration change
-        // after every start, which caused a restart loop.
+        // Set the device only when it is not the default: setting it posts a
+        // configuration change, which handleConfigurationChange ignores when the
+        // device and format did not change.
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        if explicit {
+            guard let unit = input.audioUnit else { throw MeterError.noInputDevice }
+            var id = deviceID
+            let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                              &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+            if status != noErr {
+                logger.error("cannot select device \(deviceID): \(status)")
+                throw MeterError.noInputDevice
+            }
+        }
         // The engine reads through a private aggregate device, so name the
-        // default device it wraps instead.
-        let deviceName = Self.deviceName(deviceID) ?? "Unknown device"
+        // device it wraps instead.
+        let device = AudioDevices.device(deviceID)
+        let deviceName = device?.name ?? "Unknown device"
 
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else {
@@ -99,6 +131,7 @@ final class LevelMeter {
         currentDeviceID = deviceID
         currentFormat = format
         currentDeviceName = deviceName
+        currentDevice = device
         isRunning = true
         logger.info("started on \(deviceName, privacy: .public) (\(deviceID)), \(format.channelCount) channels at \(format.sampleRate) Hz")
 
@@ -116,7 +149,7 @@ final class LevelMeter {
         guard wantsRunning, let engine else { return }
         let format = engine.inputNode.outputFormat(forBus: 0)
         let unchanged = engine.isRunning
-            && Self.defaultInputDeviceID() == currentDeviceID
+            && targetDevice()?.id == currentDeviceID
             && format.sampleRate == currentFormat?.sampleRate
             && format.channelCount == currentFormat?.channelCount
         if unchanged {
@@ -138,10 +171,12 @@ final class LevelMeter {
         currentDeviceID = nil
         currentFormat = nil
         currentDeviceName = nil
+        currentDevice = nil
         isRunning = false
     }
 
-    private func restart(reason: String) {
+    /// Rebuilds the engine. Called after wake from sleep or when audio stops arriving.
+    func restart(reason: String) {
         guard wantsRunning else { return }
         logger.info("restarting: \(reason, privacy: .public)")
         stopEngine()
@@ -153,67 +188,52 @@ final class LevelMeter {
         }
     }
 
-    // MARK: - Default device tracking
+    // MARK: - Device tracking
 
-    private static var defaultInputAddress = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultInputDevice,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
+    /// The device to read, and whether it must be set on the engine explicitly.
+    private func targetDevice() -> (id: AudioDeviceID, explicit: Bool)? {
+        let defaultID = AudioDevices.defaultInputDeviceID()
+        if let preferredDeviceUID, let id = AudioDevices.deviceID(forUID: preferredDeviceUID) {
+            return (id, id != defaultID)
+        }
+        return defaultID.map { ($0, false) }
+    }
 
-    private func addDefaultDeviceListener() {
+    /// Restarts only if the meter should read a different device, or it should run and is not running.
+    private func reconcile(reason: String) {
+        guard wantsRunning else { return }
+        if isRunning, targetDevice()?.id == currentDeviceID { return }
+        restart(reason: reason)
+    }
+
+    private static let listenedAddresses: [AudioObjectPropertyAddress] = [
+        AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                   mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain),
+        AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                   mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain),
+    ]
+
+    private func addDeviceListeners() {
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.restart(reason: "default input device changed")
+            self?.reconcile(reason: "input devices changed")
+            self?.onDevicesChange?()
         }
-        let status = AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &Self.defaultInputAddress,
-            DispatchQueue.main,
-            listener
-        )
-        if status == noErr {
-            defaultDeviceListener = listener
-        } else {
-            logger.error("cannot listen for default input device changes: \(status)")
+        for var address in Self.listenedAddresses {
+            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
+                                                             DispatchQueue.main, listener)
+            if status != noErr {
+                logger.error("cannot listen for device changes (\(address.mSelector)): \(status)")
+            }
         }
+        deviceListener = listener
     }
 
-    private func removeDefaultDeviceListener() {
-        guard let defaultDeviceListener else { return }
-        AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &Self.defaultInputAddress,
-            DispatchQueue.main,
-            defaultDeviceListener
-        )
-    }
-
-    private static func defaultInputDeviceID() -> AudioDeviceID? {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &defaultInputAddress,
-            0,
-            nil,
-            &size,
-            &deviceID
-        )
-        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
-        return deviceID
-    }
-
-    private static func deviceName(_ deviceID: AudioDeviceID) -> String? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var name: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &name)
-        guard status == noErr, let name else { return nil }
-        return name.takeRetainedValue() as String
+    private func removeDeviceListeners() {
+        guard let deviceListener else { return }
+        for var address in Self.listenedAddresses {
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
+                                                   DispatchQueue.main, deviceListener)
+        }
     }
 
     // MARK: - Level calculation
