@@ -38,13 +38,17 @@ struct ControlPanelContent {
     var currentDevice: InputDevice?
     var isLidClosed: Bool
     var showDecibels: Bool
+    var smoothDecibels: Bool
     var loginEnabled: Bool
     var loginMessage: String?
 }
 
 /// Values that change many times a second. The panel updates them in place, without a rebuild.
 struct ControlPanelLevels {
+    /// Level for the bar, refreshed quickly.
     var level: Float
+    /// Level for the dB number. Averaged and refreshed slowly when Smooth dB value is on.
+    var readout: Float
     var peak: Float
     var lastClipAt: Date?
 }
@@ -54,6 +58,7 @@ struct ControlPanelActions {
     var selectDevice: ((uid: String, name: String)?) -> Void = { _ in }
     var setMonitoring: (Bool) -> Void = { _ in }
     var setShowDecibels: (Bool) -> Void = { _ in }
+    var setSmoothDecibels: (Bool) -> Void = { _ in }
     var setLoginEnabled: (Bool) -> Void = { _ in }
     var openLoginSettings: () -> Void = {}
     var openPrivacySettings: () -> Void = {}
@@ -82,7 +87,7 @@ final class ControlPanelView: NSView {
 
     var actions = ControlPanelActions()
     private(set) var content: ControlPanelContent?
-    private var levels = ControlPanelLevels(level: LevelMeter.floorDB, peak: LevelMeter.floorDB)
+    private var levels = ControlPanelLevels(level: LevelMeter.floorDB, readout: LevelMeter.floorDB, peak: LevelMeter.floorDB)
     private(set) var controls: [PanelControl] = []
     private var focused: PanelControl?
     let scrollView = NSScrollView()
@@ -150,7 +155,7 @@ final class ControlPanelView: NSView {
         let running = content.state == .monitoring
         meterView?.image = MeterImage.make(level: running ? levels.level : LevelMeter.floorDB,
                                            peak: running ? levels.peak : LevelMeter.floorDB, text: nil)
-        levelLabel?.stringValue = "Level " + Self.formatLabel(running ? levels.level : LevelMeter.floorDB)
+        levelLabel?.stringValue = "Level " + Self.formatLabel(running ? levels.readout : LevelMeter.floorDB)
         peakLabel?.stringValue = "Peak " + Self.formatLabel(running ? levels.peak : LevelMeter.floorDB)
         lastClipLabel?.stringValue = levels.lastClipAt.map { Self.clipTimeFormatter.string(from: $0) } ?? "None"
     }
@@ -318,6 +323,9 @@ final class ControlPanelView: NSView {
 
         section("Menu bar")
         checkbox("showDecibels", "Show dB value", content.showDecibels) { [weak self] on in self?.actions.setShowDecibels(on) }
+        checkbox("smoothDecibels", "Smooth dB value", content.smoothDecibels) { [weak self] on in
+            self?.actions.setSmoothDecibels(on)
+        }
 
         section("General")
         checkbox("login", "Launch at login", content.loginEnabled) { [weak self] on in self?.actions.setLoginEnabled(on) }
