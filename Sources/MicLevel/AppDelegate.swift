@@ -87,6 +87,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // A fixed name and accessibility identifier give the item the same identity on every launch and build.
+        // Without them, macOS names it "Item-N" and AppKit sets a placeholder identifier that changes each launch,
+        // so menu bar managers such as Thaw can treat MicLevel as a new item and move it to a hidden section.
+        statusItem.autosaveName = "MicLevel"
+        statusItem.button?.setAccessibilityIdentifier("MicLevel")
+        // The label names the item and never changes; the live level and status go in the accessibility value.
+        statusItem.button?.setAccessibilityLabel("MicLevel")
         statusItem.button?.imagePosition = .imageOnly
         statusItem.button?.title = ""
         statusItem.button?.target = self
@@ -414,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let status = currentStatus {
             button.image = MeterImage.make(status: status, showsText: showDecibels)
             button.toolTip = nil
-            button.setAccessibilityLabel("MicLevel, \(status.label)")
+            button.setAccessibilityValue(status.label)
             return
         }
 
@@ -424,7 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             text: showDecibels ? ControlPanelView.formatDB(displayLevel) : nil
         )
         button.toolTip = nil
-        button.setAccessibilityLabel("MicLevel, level \(ControlPanelView.formatDB(displayLevel)) dB")
+        button.setAccessibilityValue("level \(ControlPanelView.formatDB(displayLevel)) dB")
     }
 
     /// The state shown instead of the meter, or nil when the meter is running.
