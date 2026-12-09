@@ -5,6 +5,7 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private enum DefaultsKey {
         static let showDecibels = "showDecibels"
+        static let smoothDecibels = "smoothDecibels"
         static let preferredDeviceUID = "preferredDeviceUID"
         static let preferredDeviceName = "preferredDeviceName"
     }
@@ -13,6 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private static let horizontalPadding: CGFloat = 6
     private static let levelDecayPerSecond: Float = 30
     private static let peakHoldSeconds: TimeInterval = 1.5
+    /// How often the dB number changes. The bar keeps the fast refresh; the number averages over this window
+    /// so it stays readable.
+    private static let readoutInterval: TimeInterval = 0.5
     private static let peakDecayPerSecond: Float = 20
     private static let clipThresholdDB: Float = -0.1
     /// If no audio arrives for this long while monitoring, the meter restarts.
@@ -32,6 +36,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var peakHold: Float = LevelMeter.floorDB
     private var peakHoldSetAt = Date.distantPast
     private var lastClipAt: Date?
+    /// The dB number: average power over the last readout window, in dB.
+    private var readoutLevel: Float = LevelMeter.floorDB
+    private var readoutPowerSum: Float = 0
+    private var readoutTicks = 0
+    private var readoutStartedAt = Date()
 
     private enum Access {
         case waiting   // not asked yet, or the prompt is open
@@ -52,6 +61,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var showDecibels: Bool {
         get { UserDefaults.standard.object(forKey: DefaultsKey.showDecibels) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: DefaultsKey.showDecibels) }
+    }
+
+    /// When on, the dB number is averaged over readoutInterval. When off, it follows the bar.
+    private var smoothDecibels: Bool {
+        get { UserDefaults.standard.object(forKey: DefaultsKey.smoothDecibels) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: DefaultsKey.smoothDecibels) }
     }
 
     private var preferredDevice: (uid: String, name: String)? {
@@ -194,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             currentDevice: meter.isRunning ? meter.currentDevice : nil,
             isLidClosed: isLidClosed,
             showDecibels: showDecibels,
+            smoothDecibels: smoothDecibels,
             loginEnabled: SMAppService.mainApp.status == .enabled,
             loginMessage: loginMessage
         )
@@ -220,6 +236,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         actions.setShowDecibels = { [weak self] on in
             self?.showDecibels = on
+            self?.render()
+            self?.refreshPanel()
+        }
+        actions.setSmoothDecibels = { [weak self] on in
+            self?.smoothDecibels = on
+            self?.resetReadout(keepingLevel: true)
             self?.render()
             self?.refreshPanel()
         }
@@ -324,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pendingPeak = LevelMeter.floorDB
         displayLevel = LevelMeter.floorDB
         peakHold = LevelMeter.floorDB
+        resetReadout()
         render()
     }
 
@@ -382,14 +405,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             lastClipAt = now
         }
 
+        // Average in power, not in dB, so the number matches how loud the window was.
+        readoutPowerSum += powf(10, pendingRMS / 10)
+        readoutTicks += 1
+        if !smoothDecibels {
+            readoutLevel = displayLevel
+            readoutPowerSum = 0
+            readoutTicks = 0
+        } else if now.timeIntervalSince(readoutStartedAt) >= Self.readoutInterval {
+            readoutLevel = max(LevelMeter.floorDB, 10 * log10f(readoutPowerSum / Float(readoutTicks)))
+            readoutPowerSum = 0
+            readoutTicks = 0
+            readoutStartedAt = now
+        }
+
         pendingRMS = LevelMeter.floorDB
         pendingPeak = LevelMeter.floorDB
 
         render()
         if panel.isVisible {
             if panelState != monitorState { refreshPanel() }
-            panelView.update(ControlPanelLevels(level: displayLevel, peak: peakHold, lastClipAt: lastClipAt))
+            panelView.update(ControlPanelLevels(level: displayLevel, readout: readoutLevel, peak: peakHold,
+                                                lastClipAt: lastClipAt))
         }
+    }
+
+    /// Starts a new averaging window. Keeping the level avoids a blank number when only the setting changes.
+    private func resetReadout(keepingLevel: Bool = false) {
+        if !keepingLevel { readoutLevel = LevelMeter.floorDB }
+        readoutPowerSum = 0
+        readoutTicks = 0
+        readoutStartedAt = Date()
     }
 
     private var monitorState: MonitorState {
@@ -428,10 +474,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.image = MeterImage.make(
             level: displayLevel,
             peak: peakHold,
-            text: showDecibels ? ControlPanelView.formatDB(displayLevel) : nil
+            text: showDecibels ? ControlPanelView.formatDB(readoutLevel) : nil
         )
         button.toolTip = nil
-        button.setAccessibilityValue("level \(ControlPanelView.formatDB(displayLevel)) dB")
+        button.setAccessibilityValue("level \(ControlPanelView.formatDB(readoutLevel)) dB")
     }
 
     /// The state shown instead of the meter, or nil when the meter is running.
